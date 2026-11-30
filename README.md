@@ -185,6 +185,10 @@ journalctl -u odr-journaline-encoder -f
 | `/var/lib/odr-journaline-encoder` | SQLite database (services, objects, feed cache) |
 | *(your choice)* | One `.dat` output file per service |
 
+## Extra tools
+
+- [`tools/radiovis2odr`](tools/radiovis2odr/README.md): relays a station's RadioVIS slides and text (found through RadioDNS from its ECC, EId, SId and SCIdS, or PI and frequency) into the slide folder and DLS file ODR-PadEnc reads.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md).

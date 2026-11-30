@@ -1,0 +1,15 @@
+[Unit]
+Description=RadioVIS to ODR-PadEnc bridge (slideshow + DLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Edit SERVICES at the top of the script, or pass --bearer ... options here.
+ExecStart=/usr/bin/python3 /opt/radiovis2odr/radiovis2odr.py
+Restart=always
+RestartSec=10
+# The user must be able to write the slide and DLS folders.
+User=root
+
+[Install]
+WantedBy=multi-user.target
