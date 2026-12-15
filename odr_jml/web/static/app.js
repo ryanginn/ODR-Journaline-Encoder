@@ -592,9 +592,13 @@ async function renderWizard(step) {
       S.muxInfo = r;
       toast(`Found ensemble ${r.ensemble.ecc}.${r.ensemble.eid}; subchannel id ${r.free_subchannel_id} is free.`, "ok");
     } });
+    const restoreBtn = btn("Restore a backup instead…", { cls: "sm ghost", icon: "upload", onclick: () => restoreDialog({ firstRun: true, onDone: async () => {
+      const st = await api("GET", "/api/state"); S.muxName = st.mux_name || ""; setTitle();
+      location.hash = "#/services"; renderShell();
+    } }) });
     const form = h("form", { class: "stack" }, steps, h("h1", null, "Your multiplex"),
       h("p", { class: "muted" }, "Used to label this panel and to suggest the data service ids for your Journaline services. You can change these later in Settings."),
-      h("div", { class: "row" }, readBtn),
+      h("div", { class: "row wrap" }, readBtn, restoreBtn),
       field("Multiplex name", name, { hint: "Shown on the login screen, sidebar and browser tab." }),
       h("div", { class: "grid-2" }, field("ECC", ecc, { hint: "2 hex digits, e.g. e3 for Ireland, e1 for the UK" }), field("EId (ensemble id)", eid, { hint: "4 hex digits" })),
       h("div", { class: "row" }, h("span", { class: "spacer" }), btn("Continue", { cls: "primary", type: "submit" })));
@@ -815,7 +819,9 @@ async function pageServiceList(root) {
   put(root,
     h("div", { class: "page-head" }, h("div", null, h("h1", null, "Services"),
       h("p", null, `${services.length} Journaline service${services.length === 1 ? "" : "s"} on this multiplex`)),
-      h("span", { class: "spacer" }), isEditor() ? btn("Add service", { cls: "primary", icon: "plus", onclick: addService }) : null),
+      h("span", { class: "spacer" }),
+      isAdmin() ? btn("Backup & restore", { icon: "download", onclick: () => { location.hash = "#/settings/backup"; } }) : null,
+      isEditor() ? btn("Add service", { cls: "primary", icon: "plus", onclick: addService }) : null),
     grid);
 }
 
@@ -1610,6 +1616,70 @@ async function stationLinksCard(s, m, ed) {
     } })) : null);
 }
 
+/* ============================== backup / restore ============================== */
+
+function restoreDialog({ onDone, firstRun = false } = {}) {
+  const file = h("input", { type: "file", accept: ".zip,application/zip" });
+  const mode = sel("replace", [["replace", "Replace - delete the current services, then restore"], ["add", "Add - keep the current services and add the ones in the backup"]]);
+  const withSettings = toggle("Also restore settings (multiplex name, ensemble ids, refresh interval, timezone…)", true);
+  const result = h("div", { class: "stack" });
+  let checked = null;
+  const send = async (dry) => {
+    if (!file.files[0]) { toast("Choose a backup .zip file.", "error"); return null; }
+    const fd = new FormData();
+    fd.append("file", file.files[0]); fd.append("mode", firstRun ? "replace" : mode.value);
+    fd.append("settings", withSettings.box.checked ? "1" : "0"); fd.append("dry_run", dry ? "1" : "0");
+    return api("POST", "/api/backup/restore", fd, { form: true });
+  };
+  const restoreBtn = btn("Restore", { cls: "primary", icon: "upload", disabled: true, onclick: async () => {
+    if (!firstRun && mode.value === "replace" && checked && checked.replaces.length &&
+        !(await confirmDialog(`This deletes ${checked.replaces.join(", ")} and their objects and feeds, then restores the backup. Your output files stay until the next Apply.`, { danger: true, okText: "Replace and restore" }))) return;
+    try {
+      const r = await send(false);
+      if (!r) return;
+      m.close();
+      toast(`Restored ${r.services.length} service(s)${r.settings ? " and settings" : ""} - check them, then click Apply.`, "ok");
+      onDone && onDone(r);
+    } catch (e) { /* toasted */ }
+  } });
+  const check = async () => {
+    restoreBtn.disabled = true; checked = null;
+    put(clear(result), h("div", { class: "row muted" }, h("span", { class: "spin" }), "Reading the backup…"));
+    try {
+      const r = await send(true);
+      if (!r) return clear(result);
+      checked = r;
+      put(clear(result),
+        h("div", { class: "banner green" }, icon("check"), h("div", null, h("b", null, `Backup${r.mux_name ? " of " + r.mux_name : ""}${r.created ? ", " + new Date(r.created).toLocaleString() : ""}`),
+          h("div", { class: "small" }, `${r.services.length} service(s)${r.settings ? " and settings" : ""}${r.version ? " · made with version " + r.version : ""}`))),
+        r.services.length ? h("div", { class: "table-wrap" }, h("table", null, h("thead", null, h("tr", null, h("th", null, "Service"), h("th", null, "Objects"), h("th", null, "Feeds"), h("th", null, "Output file"))),
+          h("tbody", null, r.services.map((x) => h("tr", null, h("td", null, h("b", null, x.name)), h("td", null, x.objects), h("td", null, x.feeds),
+            h("td", { class: "mono small" }, x.output_path || h("span", { class: "muted" }, "none"))))))) : null,
+        r.replaces.length ? h("div", { class: "banner red" }, icon("alert"), `Replaces: ${r.replaces.join(", ")}`) : null,
+        r.warnings.length ? h("div", { class: "banner amber" }, icon("alert"), h("ul", null, r.warnings.map((w) => h("li", null, w)))) : null);
+      restoreBtn.disabled = false;
+    } catch (e) { put(clear(result), h("div", { class: "banner red" }, icon("alert"), e.message)); }
+  };
+  file.addEventListener("change", check);
+  mode.addEventListener("change", () => { if (file.files[0]) check(); });
+  withSettings.box.addEventListener("change", () => { if (file.files[0]) check(); });
+  const m = modal({
+    title: "Restore from a backup", wide: true,
+    body: h("div", { class: "stack" },
+      h("p", { class: "muted" }, "Choose a .zip made with Download backup. It holds every service with its menus, objects, feeds and mux settings. User accounts aren't included - you keep the ones you have."),
+      field("Backup file", file), firstRun ? null : field("How", mode), withSettings.el, result),
+    foot: [btn("Cancel", { onclick: () => m.close() }), restoreBtn],
+  });
+}
+
+function backupCard() {
+  return h("div", { class: "card", id: "backup" }, h("div", { class: "card-head" }, h("div", null, h("h2", null, "Backup & restore"),
+    h("p", null, "One .zip with every service - menus, objects, feeds, mux settings - and these settings. Use it to keep a copy, or to move to a new server. User accounts and passwords are not included."))),
+  h("div", { class: "card-foot" },
+    btn("Download backup", { icon: "download", onclick: () => { location.href = "/api/backup"; } }),
+    btn("Restore from backup…", { icon: "upload", onclick: () => restoreDialog({ onDone: () => { refreshStatus(); location.hash = "#/services"; } }) })));
+}
+
 /* ============================== activity ============================== */
 
 async function pageActivity(root) {
@@ -1792,7 +1862,8 @@ async function pageSettings(root) {
           field("Refresh every (minutes)", rmin), field("Timezone", tz, { hint: "Used for feed times and for expiry times you enter." }), tzList),
         card("Security", "Network access and sessions.", priv.el, h("div", { class: "small muted" }, "Leave off unless your feeds are served from your own LAN - it stops users probing internal services through URL fetching."),
           field("Session length (hours)", sess))),
-      updatesCard(), creditsCard()));
+      backupCard(), updatesCard(), creditsCard()));
+  if (location.hash.includes("backup")) setTimeout(() => document.getElementById("backup")?.scrollIntoView({ block: "start" }), 50);
 }
 // Packet size for a bitrate: the largest DAB packet that fits a whole number of
 // times into one 24 ms frame (bitrate x 3 bytes). Mirrors build.packet_size_for.

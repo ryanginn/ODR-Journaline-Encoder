@@ -428,6 +428,113 @@ subchannels {
         root = next(o for o in self.ok("get", f"/api/services/{sid}")["object_list"] if o["jid"] == 0)
         self.assertEqual(next(i["label"] for i in root["items"] if i["target"] == long["jid"]), "Short")
 
+    def _zip_upload(self, data, **form):
+        import io
+        body = {"file": (io.BytesIO(data), "backup.zip"), **form}
+        r = self.c.post("/api/backup/restore", data=body,
+                        headers={"X-Requested-With": "odr-jml", "X-CSRF-Token": self.csrf})
+        return r.status_code, r.get_json()
+
+    def test_backup_round_trip(self):
+        import io
+        import zipfile
+        self.login_admin()
+        self.ok("put", "/api/settings", {"allow_private_urls": True, "mux_name": "Test Mux", "refresh_minutes": 30,
+                                         "ensemble": {"ecc": "e3", "eid": "c1a5"}})
+        a = self.new_service("Alpha")
+        self.ok("post", f"/api/services/{a}/objects", {"type": "list", "title": "Results", "parent": 0,
+                                                       "rows": [["A", "1"]]})
+        f = self.ok("post", f"/api/services/{a}/feeds", {"url": self.base + "/news.xml", "mode": "menu", "parent": 0})
+        b = self.new_service("Beta", packet_address=2)
+        sa = self.ok("get", f"/api/services/{a}")
+        self.ok("patch", f"/api/services/{a}", {"mux": dict(sa["mux"], linked=[{"uid": "srv-radio1", "label": "R1"}])})
+        build.run("test", apply_changes=True)
+        before = {sid: self.ok("get", f"/api/services/{sid}/preview")["objects"] for sid in (a, b)}
+
+        r = self.c.get("/api/backup", headers={"X-Requested-With": "odr-jml"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment; filename=\"journaline-backup-test-mux-", r.headers["Content-Disposition"])
+        z = zipfile.ZipFile(io.BytesIO(r.data))
+        names = z.namelist()
+        self.assertIn("manifest.json", names)
+        self.assertIn("settings.json", names)
+        self.assertEqual(sorted(n for n in names if n.startswith("services/")),
+                         ["services/01-Alpha.json", "services/02-Beta.json"])
+        self.assertNotIn("pw_hash", r.data.decode("utf-8", "replace"))
+        backup = r.data
+
+        # dry run against a changed state, then replace everything
+        self.ok("delete", f"/api/services/{b}")
+        self.ok("post", "/api/services", {"name": "Gamma"})
+        self.ok("put", "/api/settings", {"mux_name": "Other", "refresh_minutes": 60})
+        st, d = self._zip_upload(backup, mode="replace", settings="1", dry_run="1")
+        self.assertEqual(st, 200, d)
+        self.assertFalse(d["applied"])
+        self.assertEqual([x["name"] for x in d["services"]], ["Alpha", "Beta"])
+        self.assertEqual(sorted(d["replaces"]), ["Alpha", "Gamma"])
+        self.assertEqual(len(self.ok("get", "/api/services")), 2)  # nothing changed yet
+        st, d = self._zip_upload(backup, mode="replace", settings="1")
+        self.assertEqual(st, 200, d)
+        self.assertTrue(d["applied"])
+        svcs = self.ok("get", "/api/services")
+        self.assertEqual([x["name"] for x in svcs], ["Alpha", "Beta"])
+        st = self.ok("get", "/api/settings")
+        self.assertEqual((st["mux_name"], st["refresh_minutes"], st["ensemble"]["eid"]), ("Test Mux", 30, "c1a5"))
+        na = next(x for x in svcs if x["name"] == "Alpha")
+        self.assertEqual(na["mux"]["linked"], [{"uid": "srv-radio1", "label": "R1"}])
+        # same content, feed stories with the same IDs (from the cached items), revisions kept
+        after = self.ok("get", f"/api/services/{na['id']}/preview")["objects"]
+        self.assertEqual({k: v["title"] for k, v in after.items()}, {k: v["title"] for k, v in before[a].items()})
+        self.assertEqual(after[str(f["jid"])]["items"], before[a][str(f["jid"])]["items"])
+        self.assertEqual(self.ok("get", f"/api/services/{na['id']}")["feed_list"][0]["item_count"], 2)
+
+        # add mode: same output files are taken, so the copies get none
+        st, d = self._zip_upload(backup, mode="add")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(len(self.ok("get", "/api/services")), 4)
+        self.assertTrue(all(x["output_path"] == "" for x in d["services"]))
+        self.assertTrue(any("already writes to" in w for w in d["warnings"]))
+
+        # a service file on its own still loads through the per-service import
+        doc = json.loads(zipfile.ZipFile(io.BytesIO(backup)).read("services/02-Beta.json"))
+        self.ok("post", f"/api/services/{na['id']}/import", {"data": doc})
+
+    def test_backup_rejects_bad_files(self):
+        import io
+        import zipfile
+        self.login_admin()
+        st, d = self._zip_upload(b"not a zip")
+        self.assertEqual(st, 400)
+        self.assertIn("isn't a zip", d["error"])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("hello.json", "{}")
+        st, d = self._zip_upload(buf.getvalue())
+        self.assertEqual(st, 400)
+        self.assertIn("manifest", d["error"])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest.json", json.dumps({"format": "odr-journaline-encoder-backup/1"}))
+            z.writestr("services/01.json", b"\x00" * (9 * 1024 * 1024))
+        st, d = self._zip_upload(buf.getvalue())
+        self.assertEqual(st, 400)
+        self.assertIn("too large", d["error"])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("manifest.json", json.dumps({"format": "odr-journaline-encoder-backup/1"}))
+            z.writestr("services/01.json", json.dumps({"format": "odr-journaline-encoder/1",
+                                                       "service": {"name": "X", "bitrate": 999}}))
+        st, d = self._zip_upload(buf.getvalue())
+        self.assertEqual(st, 400)
+        self.assertIn("Bitrate", d["error"])
+        self.assertEqual(self.ok("get", "/api/services"), [])
+        # editors can't download or restore a whole backup
+        self.ok("post", "/api/users", {"username": "editor1", "role": "editor", "password": "editor password 1"})
+        ed = self.app.test_client()
+        ed.post("/api/login", json={"username": "editor1", "password": "editor password 1"},
+                headers={"X-Requested-With": "odr-jml"})
+        self.assertEqual(ed.get("/api/backup", headers={"X-Requested-With": "odr-jml"}).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

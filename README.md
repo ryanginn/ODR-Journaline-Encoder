@@ -153,6 +153,14 @@ components {
 - The packet size follows the bitrate, as in the SPI WebFrontend: the largest packet that fits a whole number of times into each 24 ms frame.
 - The output file is **rewritten in place** by default, because ODR-DabMux keeps the file open and rewinds it.
 
+### Backup & restore
+
+*Settings → Backup & restore* (or *Backup & restore* on the Services page) downloads **one .zip** containing every service, with its settings, mux settings, menu tree, objects, feeds (including the current stories, so they keep their object IDs) and revision indexes, plus the global settings. User accounts and passwords are **not** included.
+
+*Restore from backup…* shows what's in the file before anything changes. You can **replace** the current services or **add** the backed-up ones next to them, and choose whether to restore the settings too. To move to a new server, install there and pick *Restore a backup instead…* in the first-run setup. If an output file's folder doesn't exist on the new server, the restore still works and tells you which service needs a new output file before you Apply.
+
+Each `services/*.json` inside the zip is also a normal single-service export, so it can be loaded into one service with *Import JSON…* on that service's Settings tab.
+
 ### Users
 
 | Role | Can do |
