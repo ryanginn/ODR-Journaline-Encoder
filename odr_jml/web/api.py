@@ -1260,7 +1260,17 @@ def get_settings():
 @bp.put("/api/settings")
 @require("admin")
 def put_settings():
-    data = json_body()
+    out = _settings_fields(json_body())
+    for k, v in out.items():
+        db.set_setting(k, v)
+    if "timezone" in out:
+        db.mark_dirty()
+    scheduler.wake()
+    audit("settings.update", "", out)
+    return jsonify(ok=True)
+
+
+def _settings_fields(data):
     out = {}
     if "mux_name" in data:
         out["mux_name"] = _str(data, "mux_name", 64, False, "Multiplex name")
@@ -1280,13 +1290,249 @@ def put_settings():
             out[k] = bool(data[k])
     if "session_hours" in data:
         out["session_hours"] = _int(data, "session_hours", 1, 168, "Session length")
-    for k, v in out.items():
-        db.set_setting(k, v)
-    if "timezone" in out:
-        db.mark_dirty()
+    return out
+
+
+# --- backup / restore (admin) -------------------------------------------------------------
+
+BACKUP_FORMAT = "odr-journaline-encoder-backup/1"
+SERVICE_FORMAT = "odr-journaline-encoder/1"
+BACKUP_SETTINGS = ("mux_name", "ensemble", "mux_services", "refresh_minutes", "timezone", "allow_private_urls",
+                   "session_hours")
+BACKUP_SERVICE_FIELDS = ("name", "provider", "enabled", "output_path", "bitrate", "packet_address", "write_mode",
+                         "datagroup_mode", "toc_enabled", "toc_timeout", "compression")
+MAX_BACKUP_BYTES = 20 * 1024 * 1024          # the uploaded zip
+MAX_BACKUP_ENTRY = 8 * 1024 * 1024           # one file inside it, uncompressed
+MAX_BACKUP_TOTAL = 64 * 1024 * 1024          # everything inside it, uncompressed
+MAX_BACKUP_FILES = 300
+
+
+def _slug(name):
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-")[:40] or "service"
+
+
+def _service_doc(sid):
+    """One service in the per-service export format, with everything needed to
+    restore it exactly: settings, mux settings, objects, feeds (with their
+    current stories and story IDs) and the revision indexes on air."""
+    s = _live_service(sid)
+    row = db.q1("SELECT revisions FROM services WHERE id = ?", (sid,))
+    objs = [{k: (json.loads(v) if k in ("items", "rows", "links") else v) for k, v in o.items()} for o in s["objects"]]
+    return {"format": SERVICE_FORMAT, "service": {**{k: s[k] for k in BACKUP_SERVICE_FIELDS},
+                                                  "weights": s["weights"], "mux": s["mux"]},
+            "objects": objs,
+            "feeds": [{k: f[k] for k in build.FEED_FIELDS if k != "id"} | {"items": f["items"], "id_map": f["id_map"]}
+                      for f in s["feeds"]],
+            "revisions": json.loads(row["revisions"]) if row else {}}
+
+
+@bp.get("/api/backup")
+@require("admin")
+def download_backup():
+    import io
+    import zipfile
+    now = datetime.now().astimezone()
+    settings = db.all_settings()
+    services = db.q("SELECT id, name FROM services ORDER BY sort, id")
+    buf = io.BytesIO()
+    listing = []
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for n, sv in enumerate(services, 1):
+            name = f"services/{n:02d}-{_slug(sv['name'])}.json"
+            zf.writestr(name, json.dumps(_service_doc(sv["id"]), indent=1, ensure_ascii=False))
+            listing.append({"file": name, "name": sv["name"]})
+        zf.writestr("settings.json", json.dumps({k: settings[k] for k in BACKUP_SETTINGS}, indent=1, ensure_ascii=False))
+        zf.writestr("manifest.json", json.dumps({"format": BACKUP_FORMAT, "version": __version__,
+                                                 "created": now.isoformat(timespec="seconds"),
+                                                 "mux_name": settings.get("mux_name", ""), "services": listing},
+                                                indent=1, ensure_ascii=False))
+        zf.writestr("README.txt", "MPBNL Journaline WebFrontend backup.\n\n"
+                    "Restore it under Settings -> Backup & restore (or in the first-run setup) on any installation.\n"
+                    "services/*.json can also be loaded into a single service with its Import JSON button.\n"
+                    "User accounts and passwords are not included.\n")
+    audit("backup.download", "", {"services": len(services)})
+    mux = _slug(settings.get("mux_name") or "journaline").lower()
+    resp = make_response(buf.getvalue())
+    resp.headers["Content-Type"] = "application/zip"
+    resp.headers["Content-Disposition"] = f'attachment; filename="journaline-backup-{mux}-{now:%Y%m%d-%H%M}.zip"'
+    return resp
+
+
+def _read_backup(upload):
+    """Read an uploaded backup zip entirely in memory (nothing is extracted to
+    disk). Returns (manifest, settings, [service docs])."""
+    import io
+    import zipfile
+    raw = upload.read(MAX_BACKUP_BYTES + 1)
+    if len(raw) > MAX_BACKUP_BYTES:
+        raise ApiError("That file is larger than 20 MB - it isn't a backup from this tool.")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        infos = zf.infolist()
+    except (zipfile.BadZipFile, ValueError, OSError):
+        raise ApiError("That isn't a zip file. Choose a backup downloaded from Settings → Backup & restore.")
+    if len(infos) > MAX_BACKUP_FILES:
+        raise ApiError("The zip has too many files to be a backup.")
+    files, total = {}, 0
+    for i in infos:
+        name = i.filename
+        if i.is_dir() or not name.endswith(".json") or name.startswith("/") or ".." in name.split("/"):
+            continue
+        if i.file_size > MAX_BACKUP_ENTRY:
+            raise ApiError(f"{name[:80]} is too large.")
+        total += i.file_size
+        if total > MAX_BACKUP_TOTAL:
+            raise ApiError("The backup is too large once unpacked.")
+        try:
+            with zf.open(i) as f:
+                data = f.read(MAX_BACKUP_ENTRY + 1)
+        except (zipfile.BadZipFile, RuntimeError, OSError, ValueError):
+            raise ApiError(f"{name[:80]} can't be read - the zip is damaged or encrypted.")
+        if len(data) > MAX_BACKUP_ENTRY:
+            raise ApiError(f"{name[:80]} is too large.")
+        try:
+            files[name] = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ApiError(f"{name[:80]} isn't valid JSON.")
+    manifest = files.get("manifest.json")
+    if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
+        raise ApiError("This zip isn't a backup from the Journaline WebFrontend (manifest.json is missing).")
+    settings = files.get("settings.json") if isinstance(files.get("settings.json"), dict) else {}
+    docs = [files[k] for k in sorted(files) if k.startswith("services/")]
+    if len(docs) > 50:
+        raise ApiError("A backup can hold at most 50 services.")
+    return manifest, settings, docs
+
+
+def _clean_feed_cache(f):
+    items = f.get("items") if isinstance(f.get("items"), list) else []
+    clean = []
+    for it in items[:feeds.MAX_ITEMS]:
+        if isinstance(it, dict) and isinstance(it.get("guid"), str) and isinstance(it.get("title"), str):
+            clean.append({"guid": it["guid"][:500], "title": it["title"][:300],
+                          "text": str(it.get("text") or "")[:20000],
+                          "published": it.get("published") if isinstance(it.get("published"), str) else None})
+    id_map = {}
+    raw_map = f.get("id_map") if isinstance(f.get("id_map"), dict) else {}
+    for guid, v in raw_map.items():
+        if isinstance(guid, str) and isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= jml.MAX_FREE_ID:
+            id_map[guid[:500]] = v
+    return clean, id_map
+
+
+def _plan_service(doc, n):
+    """Validate one service doc. Returns (service row, object rows, feed rows, revisions, warnings)."""
+    if not isinstance(doc, dict) or doc.get("format") != SERVICE_FORMAT or not isinstance(doc.get("service"), dict):
+        raise ApiError(f"Service file {n} isn't in the expected format.")
+    sv = dict(doc["service"])
+    label = str(sv.get("name") or f"service {n}")[:64]
+    warnings = []
+    try:
+        path = _str(sv, "output_path", 1024, False, "Output path")
+        f = _service_fields({k: v for k, v in sv.items() if k in BACKUP_SERVICE_FIELDS and k != "output_path"},
+                            creating=True)
+        if "weights" in sv:
+            f.update(_service_fields({"weights": sv["weights"]}))
+        if "mux" in sv:
+            f["mux"] = json.dumps(_mux_fields(sv["mux"]))
+        objs, fds = doc.get("objects") or [], doc.get("feeds") or []
+        if not isinstance(objs, list) or not isinstance(fds, list) or len(objs) > 5000 or len(fds) > 200:
+            raise ApiError("too many objects or feeds")
+        rows = [_object_fields(o, creating=True) for o in objs if isinstance(o, dict)]
+        feed_rows = []
+        for raw in fds:
+            if not isinstance(raw, dict):
+                continue
+            fr = _feed_fields(raw, creating=True)
+            fr["jid"] = _jid(raw.get("jid"))
+            items, id_map = _clean_feed_cache(raw)
+            fr.update(items=json.dumps(items), id_map=json.dumps(id_map))
+            feed_rows.append(fr)
+    except ApiError as e:
+        raise ApiError(f"{label}: {e}")
+    jids = [r.get("jid") for r in rows] + [r["jid"] for r in feed_rows]
+    if None in jids or len(set(jids)) != len(jids):
+        raise ApiError(f"{label}: duplicate or missing object IDs.")
+    if path:
+        try:
+            build.check_output_path(path)
+        except ValueError as e:
+            warnings.append(f"{label}: output file {path} can't be used on this server ({e}) - "
+                            "set it on the service's Settings tab before you Apply")
+    f["output_path"] = path
+    revs = doc.get("revisions") if isinstance(doc.get("revisions"), dict) else {}
+    revs = {str(k): v for k, v in revs.items() if isinstance(v, dict) and isinstance(v.get("rev"), int)
+            and isinstance(v.get("hash", ""), str)}
+    return f, rows, feed_rows, revs, warnings
+
+
+def _restore_settings(data):
+    out = _settings_fields({k: v for k, v in data.items() if k in BACKUP_SETTINGS and k != "mux_services"})
+    ms = data.get("mux_services")
+    if isinstance(ms, list):
+        out["mux_services"] = [{"uid": str(m.get("uid", ""))[:64], "id": str(m.get("id", ""))[:16],
+                                "label": str(m.get("label", ""))[:64]} for m in ms[:200] if isinstance(m, dict)]
+    return out
+
+
+@bp.post("/api/backup/restore")
+@require("admin")
+def restore_backup():
+    """multipart: file, mode = replace | add, settings = 1 | 0, dry_run = 1 | 0"""
+    if "file" not in request.files:
+        raise ApiError("Choose a backup .zip file.")
+    mode = request.form.get("mode", "replace")
+    if mode not in ("replace", "add"):
+        raise ApiError("Mode must be replace or add.")
+    with_settings = request.form.get("settings") == "1"
+    dry = request.form.get("dry_run") == "1"
+    manifest, settings, docs = _read_backup(request.files["file"])
+    plans = [_plan_service(d, n) for n, d in enumerate(docs, 1)]
+    new_settings = _restore_settings(settings) if with_settings else {}
+    warnings = [w for p in plans for w in p[4]]
+    existing = db.q("SELECT name, output_path, packet_address FROM services") if mode == "add" else []
+    taken_paths = {e["output_path"]: e["name"] for e in existing if e["output_path"]}
+    for f, *_ in plans:
+        if f["output_path"] in taken_paths:
+            warnings.append(f"{f['name']}: {taken_paths[f['output_path']]} already writes to {f['output_path']} - "
+                            "the restored service gets no output file; set one before you Apply")
+            f["output_path"] = ""
+        elif f["output_path"]:
+            taken_paths[f["output_path"]] = f["name"]
+        clash = next((e["name"] for e in existing if e["packet_address"] == f.get("packet_address")), None)
+        if clash:
+            warnings.append(f"{f['name']}: packet address {f['packet_address']} is also used by {clash} - "
+                            "fine if they are on different subchannels")
+    summary = {
+        "created": manifest.get("created"), "version": manifest.get("version"), "mux_name": manifest.get("mux_name"),
+        "mode": mode, "settings": bool(new_settings), "warnings": warnings,
+        "services": [{"name": f["name"], "objects": len(rows), "feeds": len(fr), "output_path": f["output_path"]}
+                     for f, rows, fr, _, _ in plans],
+        "replaces": [r["name"] for r in db.q("SELECT name FROM services ORDER BY sort, id")] if mode == "replace" else [],
+    }
+    if dry:
+        return jsonify({**summary, "applied": False})
+    now = time.time()
+    with db.transaction():
+        if mode == "replace":
+            db.x("DELETE FROM services")
+        sort = (db.q1("SELECT COALESCE(MAX(sort), -1) AS m FROM services")["m"] or 0) + 1 if mode == "add" else 0
+        for n, (f, rows, feed_rows, revs, _) in enumerate(plans):
+            row = dict(f, revisions=json.dumps(revs), sort=sort + n, created_at=now, updated_at=now)
+            sid = db.x(f"INSERT INTO services({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                       tuple(row.values())).lastrowid
+            for r in rows:
+                _insert_object(sid, r)
+            for fr in feed_rows:
+                _insert_feed(sid, fr)
+        for k, v in new_settings.items():
+            db.set_setting(k, v)
+        if plans or new_settings:
+            db.set_setting("setup_complete", True)
+    db.mark_dirty()
     scheduler.wake()
-    audit("settings.update", "", out)
-    return jsonify(ok=True)
+    audit("backup.restore", "", {"mode": mode, "services": len(plans), "settings": bool(new_settings)})
+    return jsonify({**summary, "applied": True})
 
 
 # --- file browser (admin only) ------------------------------------------------------------
